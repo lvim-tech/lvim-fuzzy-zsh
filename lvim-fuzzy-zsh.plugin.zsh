@@ -37,6 +37,8 @@ typeset -g  _LVFZ_DIR=${${(%):-%x}:A:h}   # where this file is (the preview scri
 typeset -gA _lvfz_seen                 # candidates already collected (a completer may offer one twice)
 typeset -ga _lvfz_choice               # what was chosen: the contexts to add
 typeset -g  _lvfz_cut=                 # what stood after the cursor in the word completed (SUFFIX): the chosen word replaces the whole word
+typeset -gA _lvfz_orig                 # per keymap: the widget the key had before ours (Tab: expand-or-complete, or menu-complete ...)
+typeset -g  _lvfz_saved_compadd _lvfz_pf
 typeset -gi _lvfz_picked=0             # 1 when the finder was left with Tab on a choice (this round): go on inside it
 
 # compadd takes every completion function's candidates: remember them (with the context they are valid in), and let zsh have them as well, so
@@ -44,7 +46,7 @@ typeset -gi _lvfz_picked=0             # 1 when the finder was left with Tab on 
 _lvfz_compadd() {
   local -A apre hpre dscrs _oad
   local -a isfile _opts __ expl
-  zparseopts -a _opts P:=apre p:=hpre d:=dscrs X+:=expl O:=_oad A:=_oad D:=_oad f=isfile \
+  zparseopts -E -a _opts P:=apre p:=hpre d:=dscrs X+:=expl O:=_oad A:=_oad D:=_oad f=isfile \
              i: S: s: I: x: r: R: W: F: M+: E: q e Q n U C \
              J:=__ V:=__ a=__ l=__ k=__ o::=__ 1=__ 2=__
 
@@ -121,7 +123,8 @@ _lvfz_complete() {
   emulate -L zsh -o extended_glob
 
   case $#_lvfz_ctx in
-    0) return 1 ;;
+    # nothing was offered: what the completion said (0 when it only did not match what we collect, e.g. a context left to zsh)
+    0) return $ret ;;
     1) _lvfz_choice=($_lvfz_ctx[1]) ;;
     *)
       # zsh would first add what all the candidates start with: let it (the next Tab opens the finder), as it does without the plugin
@@ -145,9 +148,12 @@ _lvfz_complete() {
       zstyle -a ':lvim-fuzzy-zsh:' flags flags || flags=(--minimal --height='~40%')
       # Ctrl-P: the preview of the row under the cursor: lfz's own for a file or a directory (the target above), and for any other candidate its
       # whole text (a command of ours, which reads its row from a file of the candidates).
-      local pf=${TMPDIR:-/tmp}/lvim-fuzzy-zsh.$$.paths
+      # (the file of the candidates is private — 0700 umask, the runtime directory when there is one — and the path of the script is quoted)
+      local pf
+      pf=$(umask 077; mktemp "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/lvfz.XXXXXXXX") || return 1
+      _lvfz_pf=$pf   # (removed by the `always` block of the Tab widget even when the finder is interrupted)
       print -rl -- $paths >| $pf
-      flags+=(--preview="$_LVFZ_DIR/lvfz-preview ${(q)pf} {1}")
+      flags+=(--preview="${(q)_LVFZ_DIR}/lvfz-preview ${(q)pf} {1}")
       local out
       # the finder draws from the line the cursor is on: one line down first, so that the line being typed stays on the screen; and back up after
       # (the preview opens on the right, whatever side lfz remembers for its own runs; flags of your own come after and can say otherwise)
@@ -155,9 +161,11 @@ _lvfz_complete() {
       # the finder ends, until it is back on the line: --exit-cursor=hidden)
       echoti civis >/dev/tty 2>/dev/null
       print -n '\n' >/dev/tty
-      out=$(print -rl -- $lines | ${(z)_lvfz_cmd} --preview-window=right $flags --exit-cursor=hidden --delimiter=$'\t' --with-nth=2 --accept-nth=1 --target='{3}' --expect=tab --bind=shift-tab:ignore --no-multi)
+      # (the finder and its options are read at every Tab: a zstyle set after the plugin was loaded counts)
+      local fz; zstyle -s ':lvim-fuzzy-zsh:' command fz || fz=$_lvfz_cmd
+      out=$(print -rl -- $lines | ${(z)fz} --preview-window=right $flags --exit-cursor=hidden --delimiter=$'\t' --with-nth=2 --accept-nth=1 --target='{3}' --expect=tab --bind=shift-tab:ignore --no-multi)
       local fret=$?
-      command rm -f -- $pf
+      command rm -f -- $pf; _lvfz_pf=
       echoti cuu1 >/dev/tty 2>/dev/null
       echoti cnorm >/dev/tty 2>/dev/null
       # Esc: nothing is chosen, the line stays as it was
@@ -186,6 +194,7 @@ _lvfz_complete() {
 # The second completion pass: add the chosen word under the context it was offered in, so zsh inserts it (quoting, a prefix, a suffix such as
 # the / of a directory) exactly as it would have inserted the word from its own menu.
 _lvfz_apply() {
+  emulate -L zsh
   local c
   for c in $_lvfz_choice; do
     local -a f=("${(@ps:\1:)c}")
@@ -206,6 +215,7 @@ _lvfz_apply() {
 
 # The Tab widget: complete (collecting what is offered; the finder opens when there is a choice), then add what was chosen.
 _lvfz_tab() {
+  # (no `emulate` here: the completion this widget runs must see the user's own options — globdots, complete_in_word, menu_complete …)
   setopt localoptions
   local -i ret=0 round=0 again=1
   while (( again )); do
@@ -217,9 +227,13 @@ _lvfz_tab() {
     _lvfz_seen=()
     _lvfz_picked=0
     _lvfz_on=1
+    # `compadd` is ours only while this widget runs (a function of that name that another plugin made is put back after)
+    local had_compadd=0
+    (( $+functions[compadd] )) && { had_compadd=1; _lvfz_saved_compadd=$functions[compadd] }
+    functions[compadd]='_lvfz_compadd "$@"'
     {
-      # (the widget with compsys, not the dotted builtin: only that one runs _main_complete)
-      zle expand-or-complete || ret=$?
+      # (the widget with compsys, not the dotted builtin: only that one runs _main_complete; the key's own widget when it was another one)
+      zle ${_lvfz_orig[$KEYMAP]:-expand-or-complete} || ret=$?
       if (( $#_lvfz_choice )); then
         zle _lvfz_apply_widget || ret=$?
         # the cursor was inside the word (`vim ~/.zsh|rc`): what stood after it is part of the word that was replaced, so it goes (a completion that
@@ -230,6 +244,8 @@ _lvfz_tab() {
       fi
     } always {
       _lvfz_on=0
+      [[ -n $_lvfz_pf ]] && { command rm -f -- $_lvfz_pf; _lvfz_pf= }
+      if (( had_compadd )); then functions[compadd]=$_lvfz_saved_compadd; else unfunction compadd 2>/dev/null; fi
     }
     # Tab in the finder on a directory (the line ends in /): the finder opens again on what is inside it, until there is nothing more to choose (a
     # directory with nothing in it, a file), Enter (which chooses and ends) or Esc
@@ -250,16 +266,22 @@ _lvfz_enable() {
   # the real _main_complete is loaded and kept under another name
   if (( ! $+functions[_lvfz__main_complete] )); then
     autoload +X -Uz _main_complete 2>/dev/null
-    (( $+functions[_main_complete] )) || return 1
+    (( $+functions[_main_complete] )) || {
+      # compinit has not run yet (the plugin was loaded before it): tried again at the first prompt, after it
+      print -u2 "lvim-fuzzy-zsh: load it after compinit (it is tried again at the first prompt)"
+      return 1
+    }
     functions[_lvfz__main_complete]=$functions[_main_complete]
     functions[_main_complete]='_lvfz_complete "$@"'
   fi
-  functions[compadd]='_lvfz_compadd "$@"'
   zle -N _lvfz_tab
   zle -C _lvfz_apply_widget complete-word _lvfz_apply
   local key keymap
   zstyle -s ':lvim-fuzzy-zsh:' bind key || key='^I'
   for keymap in emacs viins main; do
+    # the widget the key has now is remembered (not ours: a second enable must not remember ourselves) and called instead of expand-or-complete
+    local w=${${(z)$(bindkey -M $keymap $key 2>/dev/null)}[2]}
+    [[ -n $w && $w != (_lvfz_tab|undefined-key) ]] && _lvfz_orig[$keymap]=$w
     bindkey -M $keymap $key _lvfz_tab 2>/dev/null
   done
 }
@@ -270,4 +292,16 @@ _lvfz_late() {
   _lvfz_enable
 }
 autoload -Uz add-zsh-hook
-_lvfz_enable && add-zsh-hook precmd _lvfz_late
+_lvfz_enable
+add-zsh-hook precmd _lvfz_late
+
+# Turn it off: the real _main_complete back, and every key the plugin bound has the widget it had.
+lvfz-disable() {
+  emulate -L zsh
+  (( $+functions[_lvfz__main_complete] )) && { functions[_main_complete]=$functions[_lvfz__main_complete]; unfunction _lvfz__main_complete }
+  local keymap key
+  zstyle -s ':lvim-fuzzy-zsh:' bind key || key='^I'
+  for keymap in emacs viins main; do
+    bindkey -M $keymap $key ${_lvfz_orig[$keymap]:-expand-or-complete} 2>/dev/null
+  done
+}

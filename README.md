@@ -42,7 +42,7 @@ It replaces `fzf-tab`: do not load both.
 
 ## Settings
 
-With `zstyle`, before or after loading:
+With `zstyle`, before or after loading (the finder `command` and its `flags` are read at every Tab; the key `bind` when the plugin loads, and again at the first prompt):
 
 ```zsh
 zstyle ':lvim-fuzzy-zsh:*' command lfz                    # the finder (default: lfz, else lvim-fuzzy-cli)
@@ -56,6 +56,10 @@ zstyle ':lvim-fuzzy-zsh:*' bind '^I'                      # the key (default: Ta
 `LVFZ_DEBUG=/tmp/lvfz.log zsh` (or `export LVFZ_DEBUG=…` before pressing `Tab`) writes down what each completion function offered: whether it says the words are files
 (`isfile`), the prefixes, and the first word. A candidate gets its file (for the icon and the preview) from `-f` and the typed directory, or, when the function
 says neither, from the word itself when that names a file that exists (`~/` is expanded).
+
+`bind` keeps what the key did before: when it was `menu-complete` or `expand-or-complete-prefix`, that widget is the one that runs the completion.
+`lvfz-disable` gives the real completion and the old key binding back for the rest of the session. The plugin wants `compinit` to have run (load it after);
+loaded before, it says so and tries again at the first prompt. `compadd` is ours only while the Tab widget runs, so other plugins that wrap it are not disturbed.
 
 ## How it works
 
